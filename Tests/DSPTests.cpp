@@ -2,6 +2,7 @@
 #include "../Source/Common/SpectralData.h"
 #include "../Source/DSP/LockFreeFIFO.h"
 #include "../Source/DSP/MaskingAnalyzer.h"
+#include "../Source/DSP/SpectrumProcessor.h"
 #include "../Source/Hub/InstanceHub.h"
 #include <cassert>
 #include <cmath>
@@ -223,6 +224,89 @@ void testSpectrogramAndDisplayModes()
     std::cout << "  -> Spectrogram 2D & Waterfall 3D thermal colormap passed!" << std::endl;
 }
 
+void test100HzSineMonotonicLobe()
+{
+    std::cout << "[TEST] Running 100 Hz Sine Wave spike-free monotonic lobe test..." << std::endl;
+
+    SpectrumProcessor proc;
+    constexpr double sampleRate = 48000.0;
+    proc.prepare(sampleRate, 512);
+    proc.setTiltSlope(TiltSlope::Flat);
+    proc.setAttackDecay(0.0f, 50.0f);
+
+    // Push 16384 samples of a pure 100 Hz sine wave
+    juce::AudioBuffer<float> buf(1, 512);
+    double phase = 0.0;
+    const double phaseInc = 2.0 * juce::MathConstants<double>::pi * 100.0 / sampleRate;
+
+    for (int block = 0; block < 32; ++block)
+    {
+        float* dst = buf.getWritePointer(0);
+        for (int n = 0; n < 512; ++n)
+        {
+            dst[n] = static_cast<float>(std::sin(phase));
+            phase += phaseInc;
+        }
+        proc.pushAudioBlock(buf, SummationMode::Mono);
+    }
+
+    // Wait briefly for worker thread to process frames
+    std::shared_ptr<const InstanceSpectralFrame> frame;
+    for (int waitIter = 0; waitIter < 50; ++waitIter)
+    {
+        juce::Thread::sleep(10);
+        frame = proc.getLatestLocalFrame();
+        if (frame && frame->magnitudesDb[140] > -20.0f)
+            break;
+    }
+
+    assert(frame != nullptr);
+
+    // Find peak display bin near 100 Hz
+    int peakIdx = 0;
+    float maxDb = -120.0f;
+    for (int i = 0; i < kNumDisplayBins; ++i)
+    {
+        if (frame->magnitudesDb[static_cast<size_t>(i)] > maxDb)
+        {
+            maxDb = frame->magnitudesDb[static_cast<size_t>(i)];
+            peakIdx = i;
+        }
+    }
+
+    const float peakFreq = kMinFreqHz * std::pow(10.0f, (static_cast<float>(peakIdx) / (kNumDisplayBins - 1)) * kLogRatioTotal);
+    assert(peakFreq > 90.0f && peakFreq < 110.0f);
+    assert(maxDb > -3.0f);
+
+    // Verify ZERO upward spikes on the left slope (50 Hz to peakIdx) and right slope (peakIdx to 200 Hz)
+    for (int i = 1; i <= peakIdx; ++i)
+    {
+        const float freq = kMinFreqHz * std::pow(10.0f, (static_cast<float>(i) / (kNumDisplayBins - 1)) * kLogRatioTotal);
+        if (freq >= 50.0f)
+        {
+            const float prevDb = frame->magnitudesDb[static_cast<size_t>(i - 1)];
+            const float currDb = frame->magnitudesDb[static_cast<size_t>(i)];
+            // Must be monotonically non-decreasing up to the 100 Hz peak (no downward drops after upward spikes!)
+            assert(currDb >= prevDb - 0.05f);
+        }
+    }
+
+    for (int i = peakIdx + 1; i < kNumDisplayBins; ++i)
+    {
+        const float freq = kMinFreqHz * std::pow(10.0f, (static_cast<float>(i) / (kNumDisplayBins - 1)) * kLogRatioTotal);
+        if (freq <= 200.0f)
+        {
+            const float prevDb = frame->magnitudesDb[static_cast<size_t>(i - 1)];
+            const float currDb = frame->magnitudesDb[static_cast<size_t>(i)];
+            // Must be monotonically non-increasing away from the 100 Hz peak (no upward spikes!)
+            assert(currDb <= prevDb + 0.05f);
+        }
+    }
+
+    std::cout << "  -> 100 Hz Sine Wave lobe is 100% smooth & monotonic (Peak: "
+              << maxDb << " dB @ " << peakFreq << " Hz, zero spikes)!" << std::endl;
+}
+
 int main()
 {
     std::cout << "========================================" << std::endl;
@@ -235,6 +319,7 @@ int main()
     testInstanceHub();
     testMIDIAndMath();
     testSpectrogramAndDisplayModes();
+    test100HzSineMonotonicLobe();
 
     std::cout << "========================================" << std::endl;
     std::cout << " ALL SPECTACROSS ENGINE TESTS PASSED!   " << std::endl;

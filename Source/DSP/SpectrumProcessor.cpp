@@ -449,6 +449,64 @@ void SpectrumProcessor::applyBallistics(float deltaSeconds)
     }
 }
 
+namespace
+{
+    /** Smooth monotone-clamped Catmull-Rom cubic interpolation across FFT bins. */
+    inline float sampleSpectrumCubicDb(const std::vector<float>& binsDb, int numBins, float exactBin) noexcept
+    {
+        if (numBins <= 0)
+            return -120.0f;
+
+        const float clampedBin = juce::jlimit(0.0f, static_cast<float>(numBins - 1), exactBin);
+        const int b1 = static_cast<int>( std::floor(clampedBin));
+        const int b2 = std::min(numBins - 1, b1 + 1);
+        const float t = clampedBin - static_cast<float>(b1);
+
+        if (t <= 1e-5f || b1 == b2)
+            return binsDb[static_cast<size_t>(b1)];
+
+        const int b0 = std::max(0, b1 - 1);
+        const int b3 = std::min(numBins - 1, b2 + 1);
+
+        const float y0 = binsDb[static_cast<size_t>(b0)];
+        const float y1 = binsDb[static_cast<size_t>(b1)];
+        const float y2 = binsDb[static_cast<size_t>(b2)];
+        const float y3 = binsDb[static_cast<size_t>(b3)];
+
+        // Catmull-Rom tangents
+        float m1 = 0.5f * (y2 - y0);
+        float m2 = 0.5f * (y3 - y1);
+
+        // Fritsch-Carlson monotonicity clamp so slopes never overshoot or create false teeth
+        const float secant = y2 - y1;
+        if (std::abs(secant) < 1e-5f)
+        {
+            m1 = 0.0f;
+            m2 = 0.0f;
+        }
+        else
+        {
+            if (m1 * secant < 0.0f) m1 = 0.0f;
+            if (m2 * secant < 0.0f) m2 = 0.0f;
+            const float maxSlope = 3.0f * std::abs(secant);
+            m1 = juce::jlimit(-maxSlope, maxSlope, m1);
+            m2 = juce::jlimit(-maxSlope, maxSlope, m2);
+        }
+
+        const float t2 = t * t;
+        const float t3 = t2 * t;
+        const float h00 =  2.0f * t3 - 3.0f * t2 + 1.0f;
+        const float h10 =         t3 - 2.0f * t2 + t;
+        const float h01 = -2.0f * t3 + 3.0f * t2;
+        const float h11 =         t3 -        t2;
+
+        const float val = h00 * y1 + h10 * m1 + h01 * y2 + h11 * m2;
+        const float lo = std::min(y1, y2);
+        const float hi = std::max(y1, y2);
+        return juce::jlimit(lo, hi, val);
+    }
+}
+
 void SpectrumProcessor::downsampleToLogBins()
 {
     const int numBins = static_cast<int>(smoothedMagnitudesDb.size());
@@ -459,33 +517,34 @@ void SpectrumProcessor::downsampleToLogBins()
         const float normX = static_cast<float>(i) / static_cast<float>(kNumDisplayBins - 1);
         const float centerFreq = kMinFreqHz * std::pow(10.0f, normX * kLogRatioTotal);
 
-        // Determine frequency bounds for this display point
+        // Determine continuous frequency bounds for this display point
         const float leftFreq  = kMinFreqHz * std::pow(10.0f, (normX - 0.5f / kNumDisplayBins) * kLogRatioTotal);
         const float rightFreq = kMinFreqHz * std::pow(10.0f, (normX + 0.5f / kNumDisplayBins) * kLogRatioTotal);
 
-        const float exactBin = centerFreq / binWidthHz;
-        const int lowBin = std::max(0, static_cast<int>(leftFreq / binWidthHz));
-        const int highBin = std::min(numBins - 1, static_cast<int>(std::ceil(rightFreq / binWidthHz)));
+        const float exactCenter = centerFreq / binWidthHz;
+        const float exactLeft   = leftFreq / binWidthHz;
+        const float exactRight  = rightFreq / binWidthHz;
+        const float binSpan     = exactRight - exactLeft;
 
-        float magVal = -120.0f;
-        float peakVal = -120.0f;
+        // Start with smooth monotone-cubic interpolation at the exact bin center
+        float magVal  = sampleSpectrumCubicDb(smoothedMagnitudesDb, numBins, exactCenter);
+        float peakVal = sampleSpectrumCubicDb(peakHoldDb, numBins, exactCenter);
 
-        if (highBin <= lowBin + 1)
+        // Only when a display bin is wider than 1 FFT bin (high frequencies), include continuous endpoints
+        // and integer FFT bins strictly inside [exactLeft, exactRight] so there are zero boundary jumps.
+        if (binSpan > 1.0f)
         {
-            // Low frequencies: interpolate between adjacent bins
-            const int b0 = juce::jlimit(0, numBins - 1, static_cast<int>(exactBin));
-            const int b1 = juce::jlimit(0, numBins - 1, b0 + 1);
-            const float frac = exactBin - static_cast<float>(b0);
+            magVal  = std::max(magVal,  sampleSpectrumCubicDb(smoothedMagnitudesDb, numBins, exactLeft));
+            magVal  = std::max(magVal,  sampleSpectrumCubicDb(smoothedMagnitudesDb, numBins, exactRight));
+            peakVal = std::max(peakVal, sampleSpectrumCubicDb(peakHoldDb, numBins, exactLeft));
+            peakVal = std::max(peakVal, sampleSpectrumCubicDb(peakHoldDb, numBins, exactRight));
 
-            magVal = smoothedMagnitudesDb[static_cast<size_t>(b0)] + frac * (smoothedMagnitudesDb[static_cast<size_t>(b1)] - smoothedMagnitudesDb[static_cast<size_t>(b0)]);
-            peakVal = peakHoldDb[static_cast<size_t>(b0)] + frac * (peakHoldDb[static_cast<size_t>(b1)] - peakHoldDb[static_cast<size_t>(b0)]);
-        }
-        else
-        {
-            // Higher frequencies: take max peak across covered bins for crisp transients
-            for (int b = lowBin; b <= highBin; ++b)
+            const int firstInnerBin = std::max(0, static_cast<int>(std::ceil(exactLeft)));
+            const int lastInnerBin  = std::min(numBins - 1, static_cast<int>(std::floor(exactRight)));
+
+            for (int b = firstInnerBin; b <= lastInnerBin; ++b)
             {
-                magVal = std::max(magVal, smoothedMagnitudesDb[static_cast<size_t>(b)]);
+                magVal  = std::max(magVal,  smoothedMagnitudesDb[static_cast<size_t>(b)]);
                 peakVal = std::max(peakVal, peakHoldDb[static_cast<size_t>(b)]);
             }
         }

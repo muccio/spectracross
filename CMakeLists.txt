@@ -134,6 +134,7 @@ endif()
 add_executable(SpectraCross_Tests
     Tests/DSPTests.cpp
     Source/DSP/MaskingAnalyzer.cpp
+    Source/DSP/SpectrumProcessor.cpp
     Source/Hub/InstanceHub.cpp
 )
 
