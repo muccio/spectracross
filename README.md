@@ -9,6 +9,8 @@
 
 SpectraCross is a high-performance, cross-platform audio plugin engineered for precision mix balance, frequency unmasking, and critical monitoring across multiple DAW tracks.
 
+📖 **[Leggi il Manuale Utente Completo (MANUALE.md)](MANUALE.md)**
+
 ---
 
 ## 🌟 Key Features
